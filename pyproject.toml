@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sql-warehouse-lite"
+version = "0.1.0"
+description = "Single-file SQLite layered warehouse ETL (raw -> staging -> star schema) in Python, pandas and sqlite3."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+    { name = "Iver Santiago Rincon Prada", email = "soyangusmacgyver@gmail.com" },
+]
+keywords = ["sqlite", "etl", "data-warehouse", "pandas", "star-schema", "data-quality"]
+dependencies = [
+    "pandas>=2.0",
+    "openpyxl>=3.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+warehouse-lite = "warehouse_lite.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
