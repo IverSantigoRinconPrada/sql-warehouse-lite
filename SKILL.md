@@ -1,3 +1,8 @@
+---
+name: sql-warehouse-lite
+description: Build a single-file SQLite layered data warehouse (raw to staging to star schema) from dirty CSV sales data with hash-based incremental loads, data-quality checks, SQL KPI marts and an Excel report. Use for small analytical warehouses and repeatable ETL.
+---
+
 # sql-warehouse-lite — SKILL
 
 Single-file SQLite layered warehouse ETL (raw → staging → star schema) in Python/pandas/sqlite3. Author: Iver Santiago Rincon Prada, v0.1.0.

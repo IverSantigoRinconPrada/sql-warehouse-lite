@@ -32,3 +32,9 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+
+[project.urls]
+Homepage = "https://github.com/IverSantigoRinconPrada/sql-warehouse-lite"
+Repository = "https://github.com/IverSantigoRinconPrada/sql-warehouse-lite"
+Issues = "https://github.com/IverSantigoRinconPrada/sql-warehouse-lite/issues"
