@@ -1,5 +1,6 @@
 # sql-warehouse-lite
 
+[![CI](https://github.com/IverSantigoRinconPrada/sql-warehouse-lite/actions/workflows/ci.yml/badge.svg)](https://github.com/IverSantigoRinconPrada/sql-warehouse-lite/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Tests](https://img.shields.io/badge/tests-pytest-brightgreen.svg)](#testing)
