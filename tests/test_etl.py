@@ -110,7 +110,11 @@ def test_dims_populated(tmp_path, dirty_data):
     assert _scalar(db, "SELECT COUNT(*) FROM dim_customer") >= 2
     assert _scalar(db, "SELECT COUNT(*) FROM dim_product") == 2
     # 2026-03-05 from US format and 2026-01-15 / 2026-02-10 -> integer date keys.
-    keys = {r[0] for r in sqlite3.connect(str(db)).execute("SELECT date_key FROM dim_date")}
+    # closing(): a bare sqlite3.connect(...).execute(...) would leak the connection.
+    from contextlib import closing
+
+    with closing(sqlite3.connect(str(db))) as conn:
+        keys = {r[0] for r in conn.execute("SELECT date_key FROM dim_date")}
     assert 20260115 in keys and 20260305 in keys
 
 
