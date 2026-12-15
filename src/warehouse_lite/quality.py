@@ -29,11 +29,11 @@ def _table_exists(conn, table: str) -> bool:
 
 
 def _count(conn, sql: str) -> int:
-    try:
-        value = conn.execute(sql).fetchone()[0]
-        return int(value or 0)
-    except sqlite3.Error:
-        return 0
+    # Let sqlite3.Error propagate: run_quality_checks turns it into a FAIL
+    # with the error in details. Returning 0 here would silently PASS a
+    # broken check (e.g. a missing column) -- a false green.
+    value = conn.execute(sql).fetchone()[0]
+    return int(value or 0)
 
 
 # Each check: (name, failed_sql, total_sql, details)
@@ -115,6 +115,37 @@ CHECKS = [
         "SELECT COUNT(*) FROM stg_customers",
         "Customers in stg_customers with an invalid email address",
     ),
+    (
+        "orphan_order_item_order",
+        "SELECT COUNT(*) FROM stg_order_items oi LEFT JOIN stg_orders o"
+        " ON o.order_id = oi.order_id WHERE o.order_id IS NULL",
+        "SELECT COUNT(*) FROM stg_order_items",
+        "Staging order items whose order_id is missing from stg_orders"
+        " (excluded from fact_sales)",
+    ),
+    (
+        "orphan_order_item_product",
+        "SELECT COUNT(*) FROM stg_order_items oi LEFT JOIN stg_products p"
+        " ON p.product_id = oi.product_id WHERE p.product_id IS NULL",
+        "SELECT COUNT(*) FROM stg_order_items",
+        "Staging order items whose product_id is missing from stg_products"
+        " (excluded from fact_sales)",
+    ),
+    (
+        "orphan_order_customer",
+        "SELECT COUNT(*) FROM stg_orders o LEFT JOIN stg_customers c"
+        " ON c.customer_id = o.customer_id WHERE c.customer_id IS NULL",
+        "SELECT COUNT(*) FROM stg_orders",
+        "Staging orders whose customer_id is missing from stg_customers"
+        " (their order items are excluded from fact_sales)",
+    ),
+    (
+        "nonpositive_quantity_staging",
+        "SELECT COUNT(*) FROM stg_order_items WHERE quantity IS NULL OR quantity <= 0",
+        "SELECT COUNT(*) FROM stg_order_items",
+        "Staging order items with null, zero, or negative quantity"
+        " (excluded from fact_sales; returns are not loaded as sales)",
+    ),
 ]
 
 
@@ -131,6 +162,10 @@ _REQUIRED = {
     "duplicate_fact_hash": ("fact_sales",),
     "invalid_staging_dates": ("stg_orders",),
     "invalid_customer_emails": ("stg_customers",),
+    "orphan_order_item_order": ("stg_order_items", "stg_orders"),
+    "orphan_order_item_product": ("stg_order_items", "stg_products"),
+    "orphan_order_customer": ("stg_orders", "stg_customers"),
+    "nonpositive_quantity_staging": ("stg_order_items",),
 }
 
 
@@ -138,7 +173,9 @@ def run_quality_checks(conn) -> list[dict]:
     """Run all quality checks against an open sqlite3 connection.
 
     Results are persisted to dq_checks and also returned as a list of dicts.
-    Missing tables are reported as FAIL (never raised).
+    Missing tables -- and any other SQL error in a check -- are reported as
+    FAIL (never raised, never silently PASSed with a count of 0).
+    The caller owns ``conn`` and must close it (see ``etl.connect``).
     """
     conn.execute(_SCHEMA)
     checked_at = _now_iso()
@@ -150,9 +187,13 @@ def run_quality_checks(conn) -> list[dict]:
             failed, total = 1, 0
             detail_text = f"{details}; missing table(s): {', '.join(missing)}"
         else:
-            failed = _count(conn, failed_sql)
-            total = _count(conn, total_sql)
-            detail_text = details
+            try:
+                failed = _count(conn, failed_sql)
+                total = _count(conn, total_sql)
+                detail_text = details
+            except sqlite3.Error as exc:
+                failed, total = 1, 0
+                detail_text = f"{details}; check failed to run: {exc}"
         result = {
             "check_name": name,
             "status": "PASS" if failed == 0 else "FAIL",

@@ -12,6 +12,8 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+import sys
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -113,6 +115,13 @@ _SCHEMA = [
 
 
 def connect(db_path: str | Path) -> sqlite3.Connection:
+    """Open a SQLite connection. The caller owns it and must close it.
+
+    Note that ``with connect(...) as conn:`` does NOT close a sqlite3
+    connection (its context manager only commits/rolls back a transaction).
+    Use ``with closing(connect(...)) as conn:`` or an explicit ``close()``
+    in a ``finally`` block.
+    """
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     return conn
@@ -161,6 +170,8 @@ def clean_date_series(series: pd.Series) -> pd.Series:
     try:
         return pd.to_datetime(text, errors="coerce", format="mixed", dayfirst=False)
     except (TypeError, ValueError):
+        # Fallback for pandas versions without format="mixed": same coercion
+        # (invalid dates -> NaT), just without per-element format inference.
         return pd.to_datetime(text, errors="coerce", dayfirst=False)
 
 
@@ -187,7 +198,13 @@ def _load_raw(conn, data_dir: Path) -> dict:
         path = data_dir / f"{source}.csv"
         if not path.exists():
             raise FileNotFoundError(f"Missing source file: {path}")
-        df = pd.read_csv(path, dtype=str, keep_default_na=False)
+        try:
+            df = pd.read_csv(path, dtype=str, keep_default_na=False)
+        except pd.errors.EmptyDataError as exc:
+            # Zero-byte file (not even a header): name the file instead of
+            # surfacing pandas' bare "No columns to parse from file".
+            # A header-only CSV is valid and loads 0 rows (handled below).
+            raise ValueError(f"{path.name} is empty (no header row): {path}") from exc
         missing = [c for c in EXPECTED_COLUMNS[source] if c not in df.columns]
         if missing:
             raise ValueError(f"{path.name} missing columns: {missing}")
@@ -340,9 +357,68 @@ ORDER BY oi.order_id, oi.order_item_id
 """
 
 
+def _excluded_breakdown(conn) -> dict:
+    """Count staging order items excluded from facts, by reason.
+
+    Reasons overlap (one item can be, e.g., both an orphan and have a bad
+    quantity), so the values do not sum to ``facts_excluded``; that total is
+    ``stg_order_items`` count minus the fact-candidate count.
+    ``orphan_order_items`` is the distinct number of staging items whose
+    order, product, or (via the order) customer is missing.
+    """
+    def count(sql: str) -> int:
+        return int(conn.execute(sql).fetchone()[0])
+
+    return {
+        "missing_order": count(
+            "SELECT COUNT(*) FROM stg_order_items oi"
+            " LEFT JOIN stg_orders o ON o.order_id = oi.order_id"
+            " WHERE o.order_id IS NULL"
+        ),
+        "missing_product": count(
+            "SELECT COUNT(*) FROM stg_order_items oi"
+            " LEFT JOIN stg_products p ON p.product_id = oi.product_id"
+            " WHERE p.product_id IS NULL"
+        ),
+        "missing_customer": count(
+            "SELECT COUNT(*) FROM stg_order_items oi"
+            " JOIN stg_orders o ON o.order_id = oi.order_id"
+            " LEFT JOIN stg_customers c ON c.customer_id = o.customer_id"
+            " WHERE c.customer_id IS NULL"
+        ),
+        "invalid_date": count(
+            "SELECT COUNT(*) FROM stg_order_items oi"
+            " JOIN stg_orders o ON o.order_id = oi.order_id"
+            " WHERE o.order_date IS NULL"
+        ),
+        "invalid_quantity": count(
+            "SELECT COUNT(*) FROM stg_order_items"
+            " WHERE quantity IS NULL OR quantity <= 0"
+        ),
+        "invalid_unit_price": count(
+            "SELECT COUNT(*) FROM stg_order_items"
+            " WHERE unit_price IS NULL OR unit_price < 0"
+        ),
+        "invalid_unit_cost": count(
+            "SELECT COUNT(*) FROM stg_order_items oi"
+            " JOIN stg_products p ON p.product_id = oi.product_id"
+            " WHERE p.unit_cost IS NULL OR p.unit_cost < 0"
+        ),
+        "orphan_order_items": count(
+            "SELECT COUNT(*) FROM stg_order_items oi"
+            " LEFT JOIN stg_orders o ON o.order_id = oi.order_id"
+            " LEFT JOIN stg_products p ON p.product_id = oi.product_id"
+            " LEFT JOIN stg_customers c ON c.customer_id = o.customer_id"
+            " WHERE o.order_id IS NULL OR p.product_id IS NULL"
+            " OR c.customer_id IS NULL"
+        ),
+    }
+
+
 def _load_facts(conn) -> dict:
     df = pd.read_sql_query(_FACT_QUERY, conn)
     candidate_count = int(conn.execute("SELECT COUNT(*) FROM stg_order_items").fetchone()[0])
+    breakdown = _excluded_breakdown(conn)
     inserted = 0
     skipped = 0
     sql = """INSERT OR IGNORE INTO fact_sales
@@ -376,6 +452,8 @@ def _load_facts(conn) -> dict:
         "facts_total": total,
         "facts_candidate_rows": int(len(df)),
         "facts_excluded": candidate_count - int(len(df)),
+        "orphan_order_items": breakdown["orphan_order_items"],
+        "facts_excluded_by_reason": breakdown,
     }
 
 
@@ -462,6 +540,21 @@ def run_pipeline(db_path: str | Path, data_dir: str | Path) -> dict:
 
     Idempotent: raw rows and fact rows already present (by SHA-256
     _row_hash) are skipped, so re-running on the same files loads nothing new.
+
+    Edge cases (never silently dropped -- see ``facts_excluded`` and
+    ``facts_excluded_by_reason`` in the returned report):
+
+    - A missing source file raises ``FileNotFoundError`` naming the file;
+      a header-only CSV loads 0 rows and the pipeline still succeeds.
+    - Malformed amounts/dates coerce to NaN/NaT in staging and are
+      excluded from ``fact_sales``, counted in ``facts_excluded``.
+    - Orphan order items (order, product, or customer missing) are
+      excluded from facts and counted in ``orphan_order_items`` /
+      ``facts_excluded_by_reason``.
+    - Quantity ``<= 0`` (zero, negative, or unparseable) is excluded:
+      returns/negative quantities are NOT loaded as sales facts.
+      ``unit_price``/``unit_cost`` must be ``>= 0`` (zero is allowed;
+      a zero price yields zero revenue and 0% margin for that line).
     """
     db_path = Path(db_path)
     data_dir = Path(data_dir)
@@ -469,76 +562,82 @@ def run_pipeline(db_path: str | Path, data_dir: str | Path) -> dict:
         raise FileNotFoundError(f"Data directory not found: {data_dir}")
     db_path.parent.mkdir(parents=True, exist_ok=True)
     started_at = _now_iso()
-    conn = connect(db_path)
-    try:
-        _create_schema(conn)
-        raw_stats = _load_raw(conn, data_dir)
-        staging_counts = _rebuild_staging(conn)
-        dim_counts = _rebuild_dims(conn)
-        fact_stats = _load_facts(conn)
-
-        monthly = get_kpi_by_month(conn)
-        category = get_kpi_by_category(conn)
-        top = get_top_customers(conn, limit=10)
-        margin = get_gross_margin_pct(conn)
-        revenue_total = float(conn.execute("SELECT COALESCE(SUM(revenue),0) FROM fact_sales").fetchone()[0])
-
-        cur = conn.execute(
-            """INSERT INTO dq_runs
-               (started_at, finished_at, rows_loaded, rows_skipped,
-                facts_inserted, facts_skipped, facts_total, status)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (started_at, _now_iso(), raw_stats["total_loaded"], raw_stats["total_skipped"],
-             fact_stats["facts_inserted"], fact_stats["facts_skipped"], fact_stats["facts_total"], "success"),
-        )
-        run_id = int(cur.lastrowid)
-        conn.commit()
-
-        # Quality checks are part of every run (persisted to dq_checks).
-        from warehouse_lite.quality import run_quality_checks  # local import: no cycle at module load
-
-        checks = run_quality_checks(conn)
-
-        report = {
-            "status": "success",
-            "run_id": run_id,
-            "started_at": started_at,
-            "db_path": str(db_path),
-            "data_dir": str(data_dir),
-            "rows_loaded": raw_stats["total_loaded"],
-            "rows_skipped": raw_stats["total_skipped"],
-            "per_table": {k: raw_stats[k] for k in _RAW_TABLES},
-            "staging_counts": staging_counts,
-            "dim_counts": dim_counts,
-            "facts_inserted": fact_stats["facts_inserted"],
-            "facts_skipped": fact_stats["facts_skipped"],
-            "facts_total": fact_stats["facts_total"],
-            "facts_candidate_rows": fact_stats["facts_candidate_rows"],
-            "facts_excluded": fact_stats["facts_excluded"],
-            "revenue_total": round(revenue_total, 2),
-            "gross_margin_pct": margin,
-            "kpi_by_month": monthly.to_dict(orient="records"),
-            "kpi_by_category": category.to_dict(orient="records"),
-            "top_customers": top.to_dict(orient="records"),
-            "dq_checks_passed": sum(1 for c in checks if c["status"] == "PASS"),
-            "dq_checks_failed": sum(1 for c in checks if c["status"] == "FAIL"),
-        }
-        return report
-    except Exception:
+    # closing(): sqlite3's own context manager does not close the connection.
+    with closing(connect(db_path)) as conn:
         try:
-            conn.execute(
+            _create_schema(conn)
+            raw_stats = _load_raw(conn, data_dir)
+            staging_counts = _rebuild_staging(conn)
+            dim_counts = _rebuild_dims(conn)
+            fact_stats = _load_facts(conn)
+
+            monthly = get_kpi_by_month(conn)
+            category = get_kpi_by_category(conn)
+            top = get_top_customers(conn, limit=10)
+            margin = get_gross_margin_pct(conn)
+            revenue_total = float(conn.execute("SELECT COALESCE(SUM(revenue),0) FROM fact_sales").fetchone()[0])
+
+            cur = conn.execute(
                 """INSERT INTO dq_runs
                    (started_at, finished_at, rows_loaded, rows_skipped,
                     facts_inserted, facts_skipped, facts_total, status)
                    VALUES (?,?,?,?,?,?,?,?)""",
-                (started_at, _now_iso(), 0, 0, 0, 0, 0, "failed"),
+                (started_at, _now_iso(), raw_stats["total_loaded"], raw_stats["total_skipped"],
+                 fact_stats["facts_inserted"], fact_stats["facts_skipped"], fact_stats["facts_total"], "success"),
             )
+            run_id = int(cur.lastrowid)
             conn.commit()
+
+            # Quality checks are part of every run (persisted to dq_checks).
+            from warehouse_lite.quality import run_quality_checks  # local import: no cycle at module load
+
+            checks = run_quality_checks(conn)
+
+            report = {
+                "status": "success",
+                "run_id": run_id,
+                "started_at": started_at,
+                "db_path": str(db_path),
+                "data_dir": str(data_dir),
+                "rows_loaded": raw_stats["total_loaded"],
+                "rows_skipped": raw_stats["total_skipped"],
+                "per_table": {k: raw_stats[k] for k in _RAW_TABLES},
+                "staging_counts": staging_counts,
+                "dim_counts": dim_counts,
+                "facts_inserted": fact_stats["facts_inserted"],
+                "facts_skipped": fact_stats["facts_skipped"],
+                "facts_total": fact_stats["facts_total"],
+                "facts_candidate_rows": fact_stats["facts_candidate_rows"],
+                "facts_excluded": fact_stats["facts_excluded"],
+                "orphan_order_items": fact_stats["orphan_order_items"],
+                "facts_excluded_by_reason": fact_stats["facts_excluded_by_reason"],
+                "revenue_total": round(revenue_total, 2),
+                "gross_margin_pct": margin,
+                "kpi_by_month": monthly.to_dict(orient="records"),
+                "kpi_by_category": category.to_dict(orient="records"),
+                "top_customers": top.to_dict(orient="records"),
+                "dq_checks_passed": sum(1 for c in checks if c["status"] == "PASS"),
+                "dq_checks_failed": sum(1 for c in checks if c["status"] == "FAIL"),
+            }
+            return report
         except Exception:
-            pass
-        raise
-    finally:
-        conn.close()
+            try:
+                conn.execute(
+                    """INSERT INTO dq_runs
+                       (started_at, finished_at, rows_loaded, rows_skipped,
+                        facts_inserted, facts_skipped, facts_total, status)
+                       VALUES (?,?,?,?,?,?,?,?)""",
+                    (started_at, _now_iso(), 0, 0, 0, 0, 0, "failed"),
+                )
+                conn.commit()
+            except Exception as secondary_exc:
+                # Best-effort failure logging only; the original exception
+                # is re-raised below, but do not swallow this one silently.
+                print(
+                    f"warning: could not log failed run to dq_runs: {secondary_exc}",
+                    file=sys.stderr,
+                )
+            raise
 
 
 # ----------------------------------------------------------------------

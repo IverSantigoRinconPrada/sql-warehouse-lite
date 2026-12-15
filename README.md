@@ -16,7 +16,7 @@ Author: **Iver Santiago Rincon Prada** · Version **0.1.0** · License MIT
 - **Dirty-data handling** — trims whitespace, parses mixed date formats to ISO `YYYY-MM-DD`, coerces currency strings (`$1,200.00`) to numbers, lower-cases emails, flags invalid emails, and deduplicates by natural key.
 - **Idempotent incremental loads** — SHA-256 row hashes make re-runs safe: raw rows and facts already present are skipped, never duplicated. Every run is logged to `dq_runs`.
 - **Star schema facts** — order-item grain joined to customers and products; `revenue = quantity × unit_price`, `cost = quantity × unit_cost`, plus `gross_profit` and `margin_pct`.
-- **Data-quality checks** — null PKs, orphan fact foreign keys, negative revenue/quantity, null revenue, duplicate fact hashes, invalid staging dates and invalid customer emails, persisted to `dq_checks`.
+- **Data-quality checks** — null PKs, orphan fact foreign keys, orphan staging order items/orders, negative revenue/quantity (including null/zero/negative staging quantities), null revenue, duplicate fact hashes, invalid staging dates and invalid customer emails, persisted to `dq_checks`. A check whose SQL cannot run is reported `FAIL` with the error in its details — never a silent pass.
 - **SQL KPIs** — revenue by month, revenue by category, top customers, and gross margin % — also exported as a formatted `.xlsx` (KPI_Monthly, KPI_Category, Top_Customers, DQ_Checks).
 - **CLI + library** — `warehouse-lite run|report|demo` commands and a simple Python API (`run_pipeline`, `run_quality_checks`, KPI functions).
 
@@ -115,7 +115,15 @@ ORDER BY d.year, d.month;
 
 ## Data quality
 
-`run_quality_checks(conn)` runs 12 checks — null PKs in dimensions/facts, orphan fact FKs (customer/product/date), negative revenue, negative quantity, null revenue, duplicate fact hashes, invalid staging dates, and invalid customer emails — and persists each result (`PASS`/`FAIL`, failed/total rows, details, timestamp) to `dq_checks`. The pipeline runs them automatically at the end of every run.
+`run_quality_checks(conn)` runs 16 checks — null PKs in dimensions/facts, orphan fact FKs (customer/product/date), orphan staging order items (missing order/product) and staging orders (missing customer), negative revenue, negative quantity in facts, null/zero/negative quantity in staging, null revenue, duplicate fact hashes, invalid staging dates, and invalid customer emails — and persists each result (`PASS`/`FAIL`, failed/total rows, details, timestamp) to `dq_checks`. The pipeline runs them automatically at the end of every run.
+
+## Edge-case handling
+
+- **Missing input file** — if a CSV named in `data_dir` is absent, the pipeline raises `FileNotFoundError` naming the exact file (the CLI prints `error: …` and exits `2`). A completely empty (zero-byte) file raises `ValueError` naming the file.
+- **Empty CSV (header only)** — loads 0 rows; the pipeline still succeeds with zeroed counts and KPIs.
+- **Malformed amounts/dates** — unparseable amounts/dates (`abc`, `N/A`, `2026-99-99`, empty) coerce to NaN/NaT in staging instead of crashing; affected lines are excluded from `fact_sales` and counted in `facts_excluded`.
+- **Orphan order items** — items whose order, product, or (via the order) customer is missing are excluded from facts and reported as `orphan_order_items` plus a per-reason breakdown in `facts_excluded_by_reason` (missing_order / missing_product / missing_customer) and by the staging orphan DQ checks. Reasons overlap, so they do not sum to `facts_excluded`.
+- **Negative/zero quantity** — quantity `<= 0` (zero, negative, or unparseable) is excluded from facts: returns/negative quantities are not loaded as sales. The DQ check `nonpositive_quantity_staging` surfaces them. `unit_price`/`unit_cost` must be `>= 0` (zero price is allowed and yields zero revenue for that line; negative/unparseable amounts are excluded).
 
 ## Sample data
 
@@ -129,7 +137,7 @@ pip install -e .
 pytest -q
 ```
 
-The test suite is fully offline: it builds small 2026 fixtures in temporary directories, verifies cleaning rules, layer contents, fact math, KPI SQL, quality-check detection (negative revenue, orphan FKs, bad dates/emails), Excel report sheets/formatting, and pipeline idempotency (second run loads and inserts nothing).
+The test suite is fully offline: it builds small 2026 fixtures in temporary directories, verifies cleaning rules, layer contents, fact math, KPI SQL, quality-check detection (negative revenue, orphan FKs, bad dates/emails), Excel report sheets/formatting, pipeline idempotency (re-runs load and insert nothing), and audit edge cases (missing/header-only/zero-byte inputs, malformed amounts/dates, orphan order items, and negative/zero quantities — see *Edge-case handling* above).
 
 ## Project structure
 

@@ -11,6 +11,7 @@ import argparse
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pandas as pd
@@ -42,8 +43,8 @@ def build_report(db_path: str | Path, output_path: str | Path) -> Path:
         raise FileNotFoundError(f"Warehouse database not found: {db_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    conn = connect(db_path)
-    try:
+    # closing(): sqlite3's own context manager does not close the connection.
+    with closing(connect(db_path)) as conn:
         monthly = get_kpi_by_month(conn)
         category = get_kpi_by_category(conn)
         top = get_top_customers(conn, limit=10)
@@ -55,8 +56,6 @@ def build_report(db_path: str | Path, output_path: str | Path) -> Path:
             )
         else:
             dq = pd.DataFrame(columns=["check_name", "status", "failed_rows", "total_rows", "details", "checked_at"])
-    finally:
-        conn.close()
 
     sheets = {
         "KPI_Monthly": monthly,
@@ -69,41 +68,44 @@ def build_report(db_path: str | Path, output_path: str | Path) -> Path:
             frame.to_excel(writer, sheet_name=sheet_name, index=False)
 
     wb = load_workbook(output_path)
-    header_fill = PatternFill(start_color=HEADER_FILL, end_color=HEADER_FILL, fill_type="solid")
-    header_font = Font(bold=True, color="FFFFFF")
-    pass_fill = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")
-    fail_fill = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
-    currency_cols = {"revenue", "cost", "gross_profit"}
-    percent_cols = {"margin_pct"}
-    for sheet_name, frame in sheets.items():
-        ws = wb[sheet_name]
-        ws.freeze_panes = "A2"
-        if ws.max_row >= 1 and ws.max_column >= 1:
-            ws.auto_filter.ref = ws.dimensions
-        for col_idx, col_name in enumerate(frame.columns, start=1):
-            cell = ws.cell(row=1, column=col_idx)
-            cell.fill = header_fill
-            cell.font = header_font
-            letter = get_column_letter(col_idx)
-            max_len = len(str(col_name))
-            fmt = None
-            if col_name in currency_cols:
-                fmt = CURRENCY_FMT
-            elif col_name in percent_cols:
-                fmt = PERCENT_FMT
-            for row_idx in range(2, ws.max_row + 1):
-                value_cell = ws.cell(row=row_idx, column=col_idx)
-                if value_cell.value is not None:
-                    max_len = max(max_len, len(str(value_cell.value)))
-                if fmt and isinstance(value_cell.value, (int, float)):
-                    value_cell.number_format = fmt
-                if sheet_name == "DQ_Checks" and col_name == "status":
-                    if value_cell.value == "PASS":
-                        value_cell.fill = pass_fill
-                    elif value_cell.value == "FAIL":
-                        value_cell.fill = fail_fill
-            ws.column_dimensions[letter].width = min(max_len + 2, 45)
-    wb.save(output_path)
+    try:
+        header_fill = PatternFill(start_color=HEADER_FILL, end_color=HEADER_FILL, fill_type="solid")
+        header_font = Font(bold=True, color="FFFFFF")
+        pass_fill = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")
+        fail_fill = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
+        currency_cols = {"revenue", "cost", "gross_profit"}
+        percent_cols = {"margin_pct"}
+        for sheet_name, frame in sheets.items():
+            ws = wb[sheet_name]
+            ws.freeze_panes = "A2"
+            if ws.max_row >= 1 and ws.max_column >= 1:
+                ws.auto_filter.ref = ws.dimensions
+            for col_idx, col_name in enumerate(frame.columns, start=1):
+                cell = ws.cell(row=1, column=col_idx)
+                cell.fill = header_fill
+                cell.font = header_font
+                letter = get_column_letter(col_idx)
+                max_len = len(str(col_name))
+                fmt = None
+                if col_name in currency_cols:
+                    fmt = CURRENCY_FMT
+                elif col_name in percent_cols:
+                    fmt = PERCENT_FMT
+                for row_idx in range(2, ws.max_row + 1):
+                    value_cell = ws.cell(row=row_idx, column=col_idx)
+                    if value_cell.value is not None:
+                        max_len = max(max_len, len(str(value_cell.value)))
+                    if fmt and isinstance(value_cell.value, (int, float)):
+                        value_cell.number_format = fmt
+                    if sheet_name == "DQ_Checks" and col_name == "status":
+                        if value_cell.value == "PASS":
+                            value_cell.fill = pass_fill
+                        elif value_cell.value == "FAIL":
+                            value_cell.fill = fail_fill
+                ws.column_dimensions[letter].width = min(max_len + 2, 45)
+        wb.save(output_path)
+    finally:
+        wb.close()
     return output_path
 
 
@@ -125,6 +127,9 @@ def run_demo(data_dir: str | Path = "examples/data", db_path: str | Path = "ware
         "rows_loaded": report["rows_loaded"],
         "rows_skipped": report["rows_skipped"],
         "facts_total": report["facts_total"],
+        "facts_excluded": report["facts_excluded"],
+        "orphan_order_items": report["orphan_order_items"],
+        "facts_excluded_by_reason": report["facts_excluded_by_reason"],
         "revenue_total": report["revenue_total"],
         "gross_margin_pct": report["gross_margin_pct"],
         "dq_checks_passed": report["dq_checks_passed"],
